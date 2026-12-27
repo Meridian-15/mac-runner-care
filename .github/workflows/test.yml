@@ -1,0 +1,17 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26-intel # GitHub is short of Apple silicon, and these usually start right away
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: test/run.sh
+  grammar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck -S warning mac-runner-care test/*.sh

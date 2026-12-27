@@ -1,0 +1,255 @@
+#!/bin/bash
+# Looks after a Mac that builds day and night. https://github.com/Meridian-15/mac-runner-care, MIT.
+#
+#   mac-runner-care look              how full the disk is, what could go, what would stop builds. Changes nothing
+#   mac-runner-care clean             if the disk is getting full: lists what goes, then deletes it
+#   mac-runner-care start             starts GitHub's runner again if it isn't running
+#   mac-runner-care every-hour on     does clean and start once an hour (off: stops that)
+#
+#   --below 30     clean only starts below 30 GB of free space
+#   --until 60     and stops once 60 GB are free
+#   --days 3       a build folder nobody touched for 3 days is old
+#
+# It only ever deletes what a tool makes again by itself: compiled files, downloads and simulators.
+set -uo pipefail
+
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+fail() { echo "mac-runner-care: $1" >&2; exit 2; }
+whole() { case "$2" in '' | *[!0-9]*) fail "$1 needs a whole number" ;; esac; }
+
+[ "$(uname -s)" = Darwin ] || fail "this only works on a Mac"
+[ "$(id -u)" -ne 0 ] || fail "run it as the user who builds, without sudo"
+case "${HOME:-}" in /?*) ;; *) fail "HOME isn't set" ;; esac
+
+what="${1:-help}" word='' below=30 goal=60 days=3
+if [ $# -gt 0 ]; then shift; fi
+if [ "$what" = every-hour ]; then word="${1:-}"; if [ $# -gt 0 ]; then shift; fi; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --below) whole "$1" "${2:-}"; below="$2"; shift 2 ;;
+    --until) whole "$1" "${2:-}"; goal="$2"; shift 2 ;;
+    --days) whole "$1" "${2:-}"; days="$2"; shift 2 ;;
+    *) fail "I don't know \"$1\". mac-runner-care help lists everything" ;;
+  esac
+done
+[ "$goal" -ge "$below" ] || goal="$below"
+
+XCODE="$HOME/Library/Developer/Xcode"
+AGENTS="$HOME/Library/LaunchAgents"
+LABEL=mac-runner-care
+LOG="$HOME/Library/Logs/mac-runner-care.log"
+
+gb() { awk -v kb="$1" 'BEGIN { if (kb >= 1048576) printf "%.1f GB", kb / 1048576; else printf "%.0f MB", kb / 1024 }'; }
+free_kb() { df -k "$HOME" | awk 'NR == 2 { print $4 }'; }
+size_kb() { du -sk "$1" 2>/dev/null | awk '{ print $1 }'; }
+
+# ---- The runners of this user, as GitHub's svc.sh installs them
+
+runners() { find "$AGENTS" -maxdepth 1 -name 'actions.runner.*.plist' 2>/dev/null | sort; }
+from() { local value; if value="$(plutil -extract "$2" raw "$1" 2>/dev/null)"; then printf '%s' "$value"; fi; }
+# Someone signed in on the screen has a session of their own. Without one, there's only the plain one ssh gets.
+session() { if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then echo "gui/$(id -u)"; else echo "user/$(id -u)"; fi; }
+runs() { # label: is it running? In either session, or in the one that's named
+  local where
+  for where in ${2:-gui user}; do
+    if [[ "$(launchctl print "$where/$(id -u)/$1" 2>/dev/null)" == *"state = running"* ]]; then return 0; fi
+  done
+  return 1
+}
+building() { # Runner.Worker lives as long as one job does
+  pgrep -u "$(id -u)" -x 'Runner.Worker|xcodebuild|swift-build' >/dev/null 2>&1
+}
+
+# ---- What can go: one line each, "KB <tab> path <tab> what it is", the least painful first
+
+old() { # folder, days: its children that nothing was written to for that long
+  local child
+  [ -d "$1" ] || return 0
+  find "$1" -mindepth 1 -maxdepth 1 ! -type l 2>/dev/null | sort | while IFS= read -r child; do
+    if [ -z "$(find "$child" -maxdepth 4 ! -type l -mtime "-$2" -print -quit 2>/dev/null)" ]; then echo "$child"; fi
+  done
+}
+line() { while IFS= read -r child; do printf '%s\t%s\t%s\n' "$(size_kb "$child")" "$child" "$1"; done; }
+candidates() {
+  local plist root
+  old "$XCODE/DerivedData" "$days" | line "compiled files, Xcode makes them again"
+  runners | while IFS= read -r plist; do
+    root="$(from "$plist" WorkingDirectory)"
+    if [ -n "$root" ] && [ -e "$root/.runner" ]; then
+      old "$root/_work" 14 | grep -v '/_work/_[^/]*$' | line "a project no build used for 14 days, the next one checks it out again"
+      old "$root/_diag" 14 | line "a log of the runner"
+    fi
+  done
+  old "$HOME/Library/Caches/org.swift.swiftpm/repositories" 30 | line "a downloaded Swift package"
+  old "$HOME/Library/Caches/CocoaPods/Pods" 30 | line "downloaded pods"
+  old "$XCODE/iOS DeviceSupport" 30 | line "for debugging on a phone, copied again when you connect it"
+}
+# Simulators belong to Apple's tool. It's asked, and it does the deleting.
+has_simctl() { xcrun --find simctl >/dev/null 2>&1; }
+dead_simulators() { xcrun simctl list devices unavailable 2>/dev/null | grep -c '([0-9A-F-]\{36\})'; }
+unused_runtimes() { xcrun simctl runtime delete --notUsedSinceDays 30 --dry-run 2>/dev/null | sed '/^[[:space:]]*$/d' | grep -vi 'no .*\(images\|runtimes\|match\)'; }
+
+# Only below one of these folders, never the folder itself, never through a link.
+may_go() {
+  local path="$1" root plist
+  case "$path" in *'/../'* | */.. | *'/./'*) return 1 ;; esac
+  [ ! -L "$path" ] || return 1
+  for root in "$XCODE/DerivedData" "$XCODE/iOS DeviceSupport" "$HOME/Library/Caches/org.swift.swiftpm/repositories" "$HOME/Library/Caches/CocoaPods/Pods"; do
+    case "$path" in "$root"/?*) return 0 ;; esac
+  done
+  while IFS= read -r plist; do
+    root="$(from "$plist" WorkingDirectory)"
+    if [ -n "$root" ]; then case "$path" in "$root"/_work/?* | "$root"/_diag/?*) return 0 ;; esac; fi
+  done < <(runners)
+  return 1
+}
+
+say_disk() { echo "$(gb "$(free_kb)") free. Cleaning starts below $below GB and stops at $goal GB."; }
+say_candidates() { # the list on stdin
+  local kb path why sum=0 n=0
+  while IFS=$'\t' read -r kb path why; do
+    printf '  %9s  %s\n             %s\n' "$(gb "$kb")" "${path/#$HOME/~}" "$why"
+    sum=$((sum + kb)) n=$((n + 1))
+  done
+  if [ "$n" -eq 0 ]; then echo "  No old files."; else echo "  $(gb "$sum") in all."; fi
+}
+
+look() {
+  local list dead runtimes archives
+  echo "Disk"; echo "  $(say_disk)"
+  echo; echo "What could go"
+  list="$(candidates)"
+  printf '%s' "${list:+$list
+}" | say_candidates
+  if has_simctl; then
+    dead="$(dead_simulators)"; if [ "$dead" -gt 0 ]; then echo "  $dead simulators whose iOS isn't installed anymore. They can't start."; fi
+    runtimes="$(unused_runtimes)"; if [ -n "$runtimes" ]; then echo "  Simulator systems nobody used for 30 days, about 8 GB to download again:"; printf '%s\n' "$runtimes" | sed 's/^/    /'; fi
+  else echo "  Xcode isn't on this Mac, so there are no simulators to look at."; fi
+  archives="$XCODE/Archives"
+  if [ -d "$archives" ]; then echo "  Not touched: $(gb "$(size_kb "$archives")") in ~/Library/Developer/Xcode/Archives. You need those to read crash reports."; fi
+  echo; echo "What stops builds"
+  stoppers
+}
+
+# ---- Clean
+
+clean() {
+  local need have list chosen kb path why left dead runtimes
+  have="$(free_kb)" need=$((goal * 1048576))
+  say_disk
+  if [ "$have" -ge $((below * 1048576)) ]; then echo "That's enough. Nothing was deleted."; return 0; fi
+  if building; then echo "A build is running. Nothing was deleted, the next time will do."; return 0; fi
+
+  list="$(candidates)" chosen='' left="$have"
+  while IFS=$'\t' read -r kb path why; do
+    if [ -z "$path" ] || [ "$left" -ge "$need" ]; then continue; fi
+    chosen="$chosen$kb	$path	$why
+"
+    left=$((left + kb))
+  done <<< "$list"
+  dead=0 runtimes=''
+  if has_simctl; then dead="$(dead_simulators)"; if [ "$left" -lt "$need" ]; then runtimes="$(unused_runtimes)"; fi; fi
+
+  echo "This goes now:"
+  printf '%s' "$chosen" | say_candidates
+  if [ "$dead" -gt 0 ]; then echo "  $dead simulators whose iOS isn't installed anymore"; fi
+  if [ -n "$runtimes" ]; then echo "  simulator systems nobody used for 30 days:"; printf '%s\n' "$runtimes" | sed 's/^/    /'; fi
+
+  while IFS=$'\t' read -r kb path why; do
+    if [ -z "$path" ]; then continue; fi
+    if building; then echo "A build has started. Stopped here."; return 0; fi
+    if may_go "$path"; then rm -rf -- "${path:?}" || echo "  Couldn't delete all of $path"; else echo "  Left alone, it isn't where I expected it: $path"; fi
+  done <<< "$chosen"
+  if [ "$dead" -gt 0 ]; then xcrun simctl delete unavailable; fi
+  if [ -n "$runtimes" ]; then xcrun simctl runtime delete --notUsedSinceDays 30; fi
+
+  have="$(free_kb)"
+  echo "Done. $(gb "$have") free."
+  if [ "$have" -lt $((below * 1048576)) ]; then echo "That's still not much. What's left is yours to decide: mac-runner-care look. If Time Machine is on, macOS may give back the space only a few hours later."; fi
+}
+
+# ---- What stops builds, and starting them again
+
+stoppers() {
+  local plist label n=0 slept restart user
+  while IFS= read -r plist; do
+    n=$((n + 1)) label="$(from "$plist" Label)"
+    if runs "$label"; then echo "  ok   $label is running."; else echo "  !!   $label isn't running. Start it: mac-runner-care start"; fi
+  done < <(runners)
+  if [ "$n" -eq 0 ]; then echo "  No runner from GitHub is installed as a service for this user."; fi
+  slept="$(pmset -g | awk '$1 == "sleep" { print $2 }')"
+  if [ "${slept:-0}" = 0 ]; then echo "  ok   It never falls asleep."; else echo "  !!   It falls asleep when nothing keeps it awake (after $slept min): sudo pmset -a sleep 0"; fi
+  restart="$(pmset -g | awk '$1 == "autorestart" { print $2 }')"
+  case "$restart" in 1) echo "  ok   It starts again after a power cut." ;; 0) echo "  !!   It stays off after a power cut: sudo pmset -a autorestart 1" ;; esac
+  user="$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null)" || user=''
+  if [ -n "$user" ]; then echo "  ok   After a restart, $user is signed in automatically."
+  elif [[ "$(fdesetup status 2>/dev/null)" == *"FileVault is On"* ]]; then echo "  !!   After a restart, someone has to type a password: FileVault is on. Then GitHub's runner starts on its own."
+  else echo "  !!   After a restart, someone has to sign in. System Settings, Users & Groups, automatic login changes that."; fi
+  if [ "$(defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null)" = 1 ]; then echo "  !!   macOS installs its updates by itself, and restarts for them. System Settings, General, Software Update changes that."; fi
+  if xcrun --find xcodebuild >/dev/null 2>&1 && ! xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then echo "  !!   Xcode was updated and isn't ready: sudo xcodebuild -runFirstLaunch"; fi
+}
+# macOS only takes a service without a screen if it says it's meant for the background. GitHub's doesn't, so a copy does.
+fitting() {
+  local copy="$HOME/Library/Caches/$LABEL/${1##*/}"
+  case "$2" in gui/*) echo "$1"; return ;; esac
+  mkdir -p "${copy%/*}" && cp "$1" "$copy" && plutil -replace LimitLoadToSessionType -string Background "$copy" && echo "$copy"
+}
+start() {
+  local plist label where n=0 bad=0 tries
+  where="$(session)"
+  while IFS= read -r plist; do
+    n=$((n + 1)) label="$(from "$plist" Label)"
+    # Someone signed in on the screen since: macOS started it there too, and the one without a screen can go.
+    if [ "$where" != "user/$(id -u)" ] && runs "$label" gui && runs "$label" user && ! building; then launchctl bootout "user/$(id -u)/$label" 2>/dev/null; fi
+    if runs "$label"; then echo "$label is running."; continue; fi
+    launchctl enable "$where/$label" 2>/dev/null
+    # Loaded and dead, or not loaded at all: one of the two brings it back.
+    launchctl kickstart "$where/$label" >/dev/null 2>&1 || launchctl bootstrap "$where" "$(fitting "$plist" "$where")" >/dev/null 2>&1
+    tries=0; until runs "$label" || [ "$tries" -ge 6 ]; do tries=$((tries + 1)); sleep 0.5; done
+    if runs "$label"; then echo "$label is running again."
+    else bad=1; echo "$label doesn't start. Its log: $(from "$plist" StandardErrorPath)"; fi
+  done < <(runners)
+  if [ "$n" -eq 0 ]; then echo "No runner from GitHub is installed as a service for this user."; return 0; fi
+  case "$where" in user/*) echo "Nobody is signed in on this Mac's screen, so it runs without one. Sign in there if a build needs the simulator." ;; esac
+  return "$bad"
+}
+
+every_hour() {
+  local plist="$AGENTS/$LABEL.plist" me where
+  me="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")" where="$(session)"
+  case "$word" in
+    on)
+      case "$where" in user/*) fail "sign in on this Mac's screen first, macOS only takes it there" ;; esac
+      mkdir -p "$AGENTS" "${LOG%/*}"
+      launchctl bootout "$where/$LABEL" 2>/dev/null
+      plutil -create xml1 "$plist"
+      plutil -insert Label -string "$LABEL" "$plist"
+      plutil -insert ProgramArguments -array "$plist"
+      for one in /bin/bash "$me" hourly --below "$below" --until "$goal" --days "$days"; do plutil -insert ProgramArguments -string "$one" -append "$plist"; done
+      plutil -insert RunAtLoad -bool true "$plist"
+      plutil -insert StartInterval -integer 3600 "$plist"
+      plutil -insert LowPriorityIO -bool true "$plist"
+      plutil -insert StandardOutPath -string "$LOG" "$plist"
+      plutil -insert StandardErrorPath -string "$LOG" "$plist"
+      launchctl bootstrap "$where" "$plist" || fail "macOS doesn't take it: $plist"
+      echo "On. It looks once an hour, and right after you sign in. What it did: $LOG" ;;
+    off)
+      launchctl bootout "$where/$LABEL" 2>/dev/null
+      rm -f -- "${plist:?}"
+      echo "Off." ;;
+    *) fail "every-hour on, or every-hour off" ;;
+  esac
+}
+
+case "$what" in
+  look) look ;;
+  clean) clean ;;
+  start) start ;;
+  every-hour) every_hour ;;
+  hourly)
+    echo; date
+    clean; start
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1000000 ]; then tail -n 2000 "$LOG" > "$LOG.short" && cat "$LOG.short" > "$LOG"; rm -f -- "${LOG:?}.short"; fi ;;
+  help | -h | --help) usage ;;
+  *) fail "I don't know \"$what\". mac-runner-care help lists everything" ;;
+esac
