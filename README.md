@@ -84,6 +84,6 @@ test/real.sh    # the real disk and a made-up service, in one folder that's gone
 
 ---
 
-Made by [Roomier](https://roomier.dev/?from=github), Meridian 15 Ltd., Calgary, Canada. We rent out a [virtual Mac on a Mac mini M6 in Calgary, one customer at a time](https://roomier.dev/mac/order?for=day&from=github) (US$15/day, US$59/week, US$139/month, unused days refunded; 12 cores, 12 GB memory, 119 GB disk (88 GB free), no Docker, no App Store sign-in) to people who are tired of the queue. This works just as well without one. Something wrong? hello@roomier.dev
+Made by [Roomier](https://roomier.dev/?from=github), Meridian 15 Ltd., Calgary, Canada. We rent out [your own macOS on a Mac mini M6 in Calgary that nobody else is on](https://roomier.dev/mac/order?for=day&from=github) (US$15/day, US$59/week, US$139/month, unused days refunded; 12 cores, 12 GB memory, 119 GB disk (88 GB free), no Docker, no Android emulator, no App Store sign-in) to people who are tired of the queue. This works just as well without one. Something wrong? hello@roomier.dev
 
 [MIT License](LICENSE). It comes without a warranty, so run `look` first. We're not affiliated with Apple or GitHub. Mac, macOS and Xcode are trademarks of Apple Inc. GitHub is a trademark of GitHub, Inc.
