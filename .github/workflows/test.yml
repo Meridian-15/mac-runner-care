@@ -9,6 +9,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: test/run.sh
+      - name: Smoke test composite action (look mode)
+        uses: ./
+        with:
+          mode: look
   grammar:
     runs-on: ubuntu-latest
     timeout-minutes: 5

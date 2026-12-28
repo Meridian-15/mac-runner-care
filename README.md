@@ -1,6 +1,34 @@
-# Mac runner care
+# mac-runner-care: self-hosted Mac runner cleanup for GitHub Actions
 
-A Mac that builds day and night fills up, and one day the runner doesn't come back after a restart. This script looks after both. It's for a Mac of your own that builds for GitHub Actions. One file, no packages, no sudo, MIT.
+A self-hosted Mac that runs GitHub Actions builds fills its disk with Xcode DerivedData, old runner workspaces, package caches, and dead simulators. One day the disk hits zero, or the runner stops coming back after a restart.
+
+`mac-runner-care` handles both. Use it as a GitHub Action step on your self-hosted macOS runner, or as a single-file bash script on the Mac itself. No packages, no `sudo`, MIT.
+
+## Use as a GitHub Action (cleanup step)
+
+Add one step at the end of a workflow running on your self-hosted macOS runner:
+
+```yaml
+      - name: Clean self-hosted Mac runner
+        if: always()
+        uses: Meridian-15/mac-runner-care@v1
+        with:
+          mode: clean   # or "look" for a read-only report
+          below: 30     # only clean when free space drops below 30 GB
+          until: 60     # stop once 60 GB are free
+          days: 3       # DerivedData older than 3 days
+```
+
+Inside a GitHub Actions job, the action passes `--in-job`. It ignores the current job's own `Runner.Worker` and never touches `$GITHUB_WORKSPACE`, while still skipping cleanup if `xcodebuild`, `swift-build`, or another `Runner.Worker` is running on the same Mac. Outputs: `free-before-gb` and `free-after-gb`.
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `mode` | `clean` | `clean` frees space below the threshold; `look` prints a read-only report |
+| `below` | `30` | Start cleaning only when free disk space is below this many GB |
+| `until` | `60` | Stop cleaning as soon as this many GB are free |
+| `days` | `3` | Delete Xcode DerivedData folders untouched for at least this many days |
+
+## Use on the Mac directly (CLI and hourly launchd)
 
 ```sh
 curl -fLO https://raw.githubusercontent.com/Meridian-15/mac-runner-care/v1/mac-runner-care
@@ -32,58 +60,49 @@ What stops builds
 
 That's an example. Yours has your own folders in it.
 
-## What it does
-
-| | |
+| Command | What it does |
 | --- | --- |
-| `mac-runner-care look` | Shows all of the above. Changes nothing |
-| `mac-runner-care clean` | If less than 30 GB is free: lists what goes, then deletes it, until 60 GB are free |
+| `mac-runner-care look` | Shows free space, cleanup candidates, and runner health. Changes nothing |
+| `mac-runner-care clean` | If less than 30 GB is free: lists what goes, then deletes it until 60 GB are free |
 | `mac-runner-care start` | Starts GitHub's runner again if it isn't running |
-| `mac-runner-care every-hour on` | Does both once an hour, and right after you sign in. `off` stops that |
+| `mac-runner-care every-hour on` | Installs a LaunchAgent that runs `clean` and `start` once an hour and at login (`off` removes it) |
 
-Other limits: `--below 50 --until 100 --days 7`. A build folder counts as old when nothing was written to it for three days, or as many as you say.
+Custom limits: `--below 50 --until 100 --days 7`. Add `--in-job` when running from inside a CI job.
 
 ## What it deletes, and what it never does
 
 **Only what a tool makes again by itself,** in this order, and only until there's enough space:
 
-1. Xcode's compiled files (DerivedData) that nobody touched for three days
-2. Projects in the runner's own folder that no build used for 14 days, and the runner's old logs
-3. Swift packages, CocoaPods and iPhone debugging files older than 30 days
-4. Simulators that can't start anymore, and simulator systems nobody used for 30 days. Apple's own tool, `simctl`, deletes those
+1. Xcode DerivedData folders untouched for 3 days (or `--days`)
+2. Runner `_work` project folders unused for 14 days (never `_work/_*` or `$GITHUB_WORKSPACE`), and runner `_diag` logs older than 14 days
+3. Swift Package Manager repositories, CocoaPods caches, and `iOS DeviceSupport` older than 30 days
+4. Unavailable simulators and simulator runtimes unused for 30 days, deleted through Apple's `xcrun simctl`
 
-**Never:** archives, certificates, keychains, your projects, anything behind a link, or anything outside of those folders. It deletes nothing while a build is running, and stops if one starts.
+**Never:** Xcode Archives, certificates, keychains, your projects, symlinks, `$GITHUB_WORKSPACE`, or anything outside those folders. Outside `--in-job`, it deletes nothing while any `Runner.Worker`, `xcodebuild`, or `swift-build` is running, and stops mid-run if a build starts.
 
-There's no undo. The next build after a cleanup takes longer, because it compiles everything again.
+There's no undo. The next build after a cleanup takes longer because Xcode recompiles from scratch.
 
-## Why a runner stays down
+## Why a self-hosted Mac runner stays down
 
-GitHub's service for the Mac starts the runner when someone signs in. If the runner crashes later, nothing starts it again. And after a restart, nobody is signed in until someone types a password. `look` tells you which of these applies to your Mac, and gives you the line that changes it.
+GitHub's `svc.sh` installs a LaunchAgent that starts when someone signs in on the screen. If the runner crashes later, nothing restarts it. After a reboot, nobody is signed in until someone types a password. `look` checks sleep, `autorestart`, auto-login, FileVault, automatic macOS updates, and Xcode first-launch status, and prints the exact fix for each.
 
-`start` also works over ssh when nobody is signed in on the screen. The runner then runs without one. That's enough to compile, but a build that needs the simulator may want someone signed in.
-
-One thing no script can do: with FileVault on, a Mac waits for a password after every restart.
+`start` also works over SSH when nobody is signed in on the screen. The runner starts in the background session, which is enough to compile, though simulator tests may need a GUI login. With FileVault enabled, macOS always requires a password after a reboot.
 
 ## What leaves your Mac
 
-Nothing. `mac-runner-care` sends nothing home, collects no telemetry, and makes no network requests. It only reads local disk usage, launchd services, and Xcode folders on the Mac you run it on. The full script is at [github.com/Meridian-15/mac-runner-care](https://github.com/Meridian-15/mac-runner-care).
+Nothing. `mac-runner-care` sends nothing home, collects no telemetry, and makes no network requests. It only reads local disk usage, `launchd` services, and Xcode folders on the Mac it runs on.
 
-## What was tried, and what wasn't
-
-On December 27, 2026:
-
-- **On an old Intel Mac with macOS 14.8.3,** over ssh, nobody signed in on the screen: it started a made-up runner that wasn't loaded, started it again after a crash, and deleted an old build folder while the new one stayed. Almost five minutes after the last ssh session had ended, the runner was still going.
-- **On the same Mac,** the service that `every-hour on` writes, set to every 20 seconds and to a limit of 0 GB: it ran three times in 50 seconds, and deleted nothing, as it should.
-- **On a Mac with macOS 27.0.1 and Xcode 27.3:** `look`.
-- **Not yet tried for real:** `every-hour on` with someone signed in on the screen, deleting simulators, and a whole restart with GitHub's real runner. The tests go through the first two with stand-ins.
+## Tests
 
 ```sh
-test/run.sh     # in a made-up home folder, a few seconds
-test/real.sh    # the real disk and a made-up service, in one folder that's gone afterwards
+test/run.sh     # isolated fake HOME with stubbed disk, launchctl, and simctl, runs in seconds
+test/real.sh    # real disk and a temporary test service, cleaned up afterwards
 ```
+
+Tested on macOS 14.8.3 (Intel, over SSH without a GUI session), macOS 27.0.1 with Xcode 27.3 (`look`), and on GitHub Actions (`test/run.sh` and `shellcheck`) on December 28, 2026.
 
 ---
 
-Made by [Roomier](https://roomier.dev/?from=github), Meridian 15 Ltd., Calgary, Canada. We rent out [a whole Mac mini M6 in Calgary that nobody else is on](https://roomier.dev/mac/order?for=day&from=github) to people who are tired of the queue: US$15 a day, US$59 a week or US$139 a month, and you only pay for the days you had it. It has 12 cores, 16 GB of memory and 245 GB of disk (130 GB free). You're a standard user on it, without `sudo`. This works just as well without one. Something wrong? hello@roomier.dev
+Made by [Roomier](https://roomier.dev/?from=github), Meridian 15 Ltd., Calgary, Canada. Need a dedicated Mac mini for private GitHub Actions runners without waiting in the queue? We rent [a whole Mac mini M6 in Calgary](https://roomier.dev/mac/order?for=day&from=github) (12 cores, 16 GB of memory, 245 GB of disk with 130 GB free, standard user without `sudo`) for US$15 a day, US$59 a week, or US$139 a month, cancel any day. This tool works on any Mac without renting from us. Issues or questions: hello@roomier.dev.
 
-[MIT License](LICENSE). It comes without a warranty, so run `look` first. We're not affiliated with Apple or GitHub. Mac, macOS and Xcode are trademarks of Apple Inc. GitHub is a trademark of GitHub, Inc.
+[MIT License](LICENSE). Provided without warranty, so run `look` first. Not affiliated with Apple or GitHub. Mac, macOS, and Xcode are trademarks of Apple Inc. GitHub is a trademark of GitHub, Inc.

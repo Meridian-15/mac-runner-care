@@ -9,6 +9,7 @@
 #   --below 30     clean only starts below 30 GB of free space
 #   --until 60     and stops once 60 GB are free
 #   --days 3       a build folder nobody touched for 3 days is old
+#   --in-job       safe inside a GitHub Actions step (ignores own Runner.Worker, keeps GITHUB_WORKSPACE)
 #
 # It only ever deletes what a tool makes again by itself: compiled files, downloads and simulators.
 set -uo pipefail
@@ -21,7 +22,7 @@ whole() { case "$2" in '' | *[!0-9]*) fail "$1 needs a whole number" ;; esac; }
 [ "$(id -u)" -ne 0 ] || fail "run it as the user who builds, without sudo"
 case "${HOME:-}" in /?*) ;; *) fail "HOME isn't set" ;; esac
 
-what="${1:-help}" word='' below=30 goal=60 days=3
+what="${1:-help}" word='' below=30 goal=60 days=3 in_job=0
 if [ $# -gt 0 ]; then shift; fi
 if [ "$what" = every-hour ]; then word="${1:-}"; if [ $# -gt 0 ]; then shift; fi; fi
 while [ $# -gt 0 ]; do
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
     --below) whole "$1" "${2:-}"; below="$2"; shift 2 ;;
     --until) whole "$1" "${2:-}"; goal="$2"; shift 2 ;;
     --days) whole "$1" "${2:-}"; days="$2"; shift 2 ;;
+    --in-job) in_job=1; shift ;;
     *) fail "I don't know \"$1\". mac-runner-care help lists everything" ;;
   esac
 done
@@ -56,8 +58,38 @@ runs() { # label: is it running? In either session, or in the one that's named
   done
   return 1
 }
+ancestors() {
+  local p="$$" pp
+  while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ]; do
+    echo "$p"
+    pp="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$pp" ] && [ "$pp" != "$p" ] || break
+    p="$pp"
+  done
+}
+other_worker() {
+  local pids anc pid
+  pids="$(pgrep -u "$(id -u)" -x 'Runner.Worker' 2>/dev/null)" || return 1
+  anc="$(ancestors)"
+  while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
+    if ! printf '%s\n' "$anc" | grep -qx "$pid"; then return 0; fi
+  done <<< "$pids"
+  return 1
+}
 building() { # Runner.Worker lives as long as one job does
+  if [ "$in_job" -eq 1 ]; then
+    pgrep -u "$(id -u)" -x 'xcodebuild|swift-build' >/dev/null 2>&1 || other_worker
+    return
+  fi
   pgrep -u "$(id -u)" -x 'Runner.Worker|xcodebuild|swift-build' >/dev/null 2>&1
+}
+is_active_workspace() {
+  local ws="${GITHUB_WORKSPACE:-}"
+  [ -n "$ws" ] || return 1
+  ws="${ws%/}"
+  case "$ws" in "$1" | "$1"/*) return 0 ;; esac
+  return 1
 }
 
 # ---- What can go: one line each, "KB <tab> path <tab> what it is", the least painful first
@@ -76,7 +108,9 @@ candidates() {
   runners | while IFS= read -r plist; do
     root="$(from "$plist" WorkingDirectory)"
     if [ -n "$root" ] && [ -e "$root/.runner" ]; then
-      old "$root/_work" 14 | grep -v '/_work/_[^/]*$' | line "a project no build used for 14 days, the next one checks it out again"
+      old "$root/_work" 14 | grep -v '/_work/_[^/]*$' | while IFS= read -r child; do
+        is_active_workspace "$child" || echo "$child"
+      done | line "a project no build used for 14 days, the next one checks it out again"
       old "$root/_diag" 14 | line "a log of the runner"
     fi
   done
@@ -94,6 +128,7 @@ may_go() {
   local path="$1" root plist
   case "$path" in *'/../'* | */.. | *'/./'*) return 1 ;; esac
   [ ! -L "$path" ] || return 1
+  ! is_active_workspace "$path" || return 1
   for root in "$XCODE/DerivedData" "$XCODE/iOS DeviceSupport" "$HOME/Library/Caches/org.swift.swiftpm/repositories" "$HOME/Library/Caches/CocoaPods/Pods"; do
     case "$path" in "$root"/?*) return 0 ;; esac
   done

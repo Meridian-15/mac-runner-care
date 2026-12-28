@@ -1,0 +1,59 @@
+name: macOS Runner Cleanup
+description: Clean Xcode DerivedData, old workspaces, caches, and dead simulators on self-hosted macOS runners.
+author: Meridian 15 Ltd.
+branding:
+  icon: trash-2
+  color: gray-dark
+inputs:
+  mode:
+    description: 'Run "clean" to free disk space when below threshold, or "look" for a read-only report.'
+    required: false
+    default: clean
+  below:
+    description: Start cleaning only when free disk space is below this many GB.
+    required: false
+    default: '30'
+  until:
+    description: Stop cleaning once this many GB of disk space are free.
+    required: false
+    default: '60'
+  days:
+    description: Delete Xcode DerivedData folders untouched for at least this many days.
+    required: false
+    default: '3'
+outputs:
+  free-before-gb:
+    description: Free disk space in GB before the step ran (whole number).
+    value: ${{ steps.care.outputs.free-before-gb }}
+  free-after-gb:
+    description: Free disk space in GB after the step ran (whole number).
+    value: ${{ steps.care.outputs.free-after-gb }}
+runs:
+  using: composite
+  steps:
+    - id: care
+      shell: bash
+      env:
+        CARE_MODE: ${{ inputs.mode }}
+        CARE_BELOW: ${{ inputs.below }}
+        CARE_UNTIL: ${{ inputs.until }}
+        CARE_DAYS: ${{ inputs.days }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if [ "$(uname -s)" != Darwin ]; then
+          echo "::warning::mac-runner-care only runs on macOS runners; skipping on $(uname -s)."
+          exit 0
+        fi
+        case "$CARE_MODE" in
+          look | clean) ;;
+          *)
+            echo "::error::Invalid mode \"$CARE_MODE\". Expected \"clean\" or \"look\"."
+            exit 2
+            ;;
+        esac
+        free_gb() { df -k "$HOME" | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }'; }
+        before="$(free_gb)"
+        echo "free-before-gb=$before" >> "$GITHUB_OUTPUT"
+        "$ACTION_PATH/mac-runner-care" "$CARE_MODE" --in-job --below "$CARE_BELOW" --until "$CARE_UNTIL" --days "$CARE_DAYS"
+        after="$(free_gb)"
+        echo "free-after-gb=$after" >> "$GITHUB_OUTPUT"

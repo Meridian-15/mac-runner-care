@@ -14,7 +14,7 @@ mkdir -p "$box/bin" "$box/says"
 stub() { printf '#!/bin/bash\n%s\n' "$2" > "$box/bin/$1"; chmod +x "$box/bin/$1"; }
 stub df 'echo header; echo "disk 1 1 $(cat '"$box"'/says/free) 1% /"'
 stub du 'printf "%s\t%s\n" 629145 "${@: -1}"' # everything is 600 MB
-stub pgrep '[ -e '"$box"'/says/building ]'
+stub pgrep 'if [ -e '"$box"'/says/pgrep_out ]; then cat '"$box"'/says/pgrep_out; exit 0; fi; if [ -e '"$box"'/says/building ]; then echo 99999; exit 0; fi; exit 1'
 stub pmset 'echo " sleep                1 (sleep prevented by caffeinate)"; echo " autorestart          0"'
 stub fdesetup 'echo "FileVault is On."'
 stub defaults 'exit 1'
@@ -33,7 +33,7 @@ fresh() { # a home as it looks after some weeks of builds
   plutil -create xml1 "$H/Library/LaunchAgents/actions.runner.acme-app.mini.plist"
   plutil -insert Label -string actions.runner.acme-app.mini "$H/Library/LaunchAgents/actions.runner.acme-app.mini.plist"
   plutil -insert WorkingDirectory -string "$H/runner" "$H/Library/LaunchAgents/actions.runner.acme-app.mini.plist"
-  rm -f "$box/says/up" "$box/says/building" "$box/says/xcrun" "$box/says/launchctl"
+  rm -f "$box/says/up" "$box/says/building" "$box/says/pgrep_out" "$box/says/xcrun" "$box/says/launchctl"
   D="$H/Library/Developer/Xcode/DerivedData"
 }
 care() { HOME="$H" PATH="$box/bin:$PATH" "$here/mac-runner-care" "$@" 2>&1; }
@@ -82,4 +82,27 @@ for words in "" "clean --below" "clean --below x" "clean --everything" "delete";
   care $words > /dev/null
   check "\"$words\" deletes nothing" "$(there "$D/Old-a")" yes
 done
+
+# --in-job tests (used by action.yml inside a GitHub Actions step)
+fresh; disk 20
+# Stub pgrep so Runner.Worker returns our own PID (an ancestor of mac-runner-care)
+stub pgrep 'case "$*" in *Runner.Worker*) echo '"$$"' ;; *) exit 1 ;; esac'
+GITHUB_WORKSPACE="$H/runner/_work/idle/repo" care clean --in-job > /dev/null
+check "--in-job cleans when only our own Runner.Worker runs" "$(there "$D/Old-a")" no
+check "--in-job never deletes GITHUB_WORKSPACE" "$(there "$H/runner/_work/idle")" yes
+
+fresh; disk 20
+# Another Runner.Worker (not our ancestor) stops cleanup
+stub pgrep 'case "$*" in *Runner.Worker*) echo 99998 ;; *) exit 1 ;; esac'
+care clean --in-job > /dev/null
+check "--in-job skips when another Runner.Worker runs" "$(there "$D/Old-a")" yes
+
+fresh; disk 20
+# Active xcodebuild stops cleanup even with --in-job
+stub pgrep 'case "$*" in *xcodebuild*) echo 99997 ;; *) exit 1 ;; esac'
+care clean --in-job > /dev/null
+check "--in-job skips when xcodebuild runs" "$(there "$D/Old-a")" yes
+
+# Validate action.yml exists and references mac-runner-care --in-job
+check "action.yml exists and uses --in-job" "$(grep -c -- '--in-job' "$here/action.yml")" 1
 exit "$bad"
