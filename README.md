@@ -99,7 +99,9 @@ test/run.sh     # isolated fake HOME with stubbed disk, launchctl, and simctl, r
 test/real.sh    # real disk and a temporary test service, cleaned up afterwards
 ```
 
-Tested on macOS 14.8.3 (Intel, over SSH without a GUI session), macOS 27.0.1 with Xcode 27.3 (`look`), and on GitHub Actions (`test/run.sh` and `shellcheck`) on December 28, 2026.
+**Tried for real:** on macOS 14.8.3 (Intel, over SSH, nobody signed in on the screen) it started a runner again after a crash and deleted an old build folder while the new one stayed. On macOS 27.0.1 with Xcode 27.3: `look`. On every push, the action cleans one of GitHub's own Macs from inside a job: an old DerivedData folder has to go, a new one and the checkout have to stay.
+
+**Not tried for real yet:** `every-hour on` with someone signed in on the screen, deleting simulators, and a whole restart with GitHub's own runner. The tests go through the first two with stand-ins.
 
 ---
 

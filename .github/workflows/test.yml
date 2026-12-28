@@ -13,6 +13,28 @@ jobs:
         uses: ./
         with:
           mode: look
+      - name: An old build folder and a new one
+        run: |
+          D="$HOME/Library/Developer/Xcode/DerivedData"
+          mkdir -p "$D/Old-try/Build" "$D/New-try/Build"
+          mkfile 200m "$D/Old-try/Build/big"
+          touch "$D/New-try/Build/fresh"
+          touch -t "$(date -v-9d +%Y%m%d%H%M)" "$D/Old-try/Build/big" "$D/Old-try/Build" "$D/Old-try"
+      - name: Clean from inside a job
+        id: clean
+        uses: ./
+        with:
+          mode: clean
+          below: 99999
+          until: 99999
+          days: 3
+      - name: Only the old one is gone
+        run: |
+          D="$HOME/Library/Developer/Xcode/DerivedData"
+          test ! -e "$D/Old-try"
+          test -e "$D/New-try/Build/fresh"
+          test -e "$GITHUB_WORKSPACE/action.yml"
+          echo "before ${{ steps.clean.outputs.free-before-gb }} GB, after ${{ steps.clean.outputs.free-after-gb }} GB"
   grammar:
     runs-on: ubuntu-latest
     timeout-minutes: 5
